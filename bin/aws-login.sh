@@ -43,12 +43,10 @@ selected=()
 if (( all )); then
   selected=("${sso_profiles[@]}")
 elif command -v fzf >/dev/null 2>&1; then
-  if ! picked="$(printf '%s\n' "${sso_profiles[@]}" | fzf --multi \
+  picked="$(printf '%s\n' "${sso_profiles[@]}" | fzf --multi \
     --prompt='AWS profiles> ' \
     --header='TAB: marcar/desmarcar | CTRL-A: marcar todos | ENTER: confirmar' \
-    --bind 'ctrl-a:select-all')"; then
-    exit 0
-  fi
+    --bind 'ctrl-a:select-all')" || picked=''
   while IFS= read -r profile; do
     [[ -n "$profile" ]] && selected+=("$profile")
   done <<< "$picked"
@@ -67,9 +65,15 @@ else
     choice="${choice//,/ }"
     IFS=' ' read -r -a indexes <<< "$choice"
     for idx in "${indexes[@]}"; do
-      [[ "$idx" =~ ^[0-9]+$ ]] || continue
+      if [[ ! "$idx" =~ ^[0-9]+$ ]]; then
+        printf 'Ignorando opção inválida: %s\n' "$idx" >&2
+        continue
+      fi
       index=$((10#$idx))
-      (( index >= 1 && index <= ${#sso_profiles[@]} )) || continue
+      if (( index < 1 || index > ${#sso_profiles[@]} )); then
+        printf 'Ignorando opção inválida: %s\n' "$idx" >&2
+        continue
+      fi
       selected+=("${sso_profiles[$((index - 1))]}")
     done
   fi

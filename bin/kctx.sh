@@ -179,8 +179,14 @@ if regions=$(aws ec2 describe-regions \
         done
     fi
 else
-    : > "${workdir}/failed-regions.${profile}"
-    : > "${workdir}/failed-profiles.${profile}"
+    configured_region=$(aws configure get region --profile "$profile" 2>/dev/null)
+    if [[ -n "$configured_region" ]]; then
+        printf '%s\t%s\n' "$profile" "$configured_region" > "${workdir}/regions.${profile}"
+        rm -f -- "$error_file"
+    else
+        : > "${workdir}/failed-regions.${profile}"
+        : > "${workdir}/failed-profiles.${profile}"
+    fi
 fi
 EOF
             chmod +x "${workdir}/fetch_regions.sh"
@@ -232,9 +238,11 @@ EOF
         local fresh_file="${workdir}/fresh.tsv"
         local merged_file="${workdir}/merged.tsv"
         local failed_profiles_file="${workdir}/failed_profiles.tsv"
+        local failed_regions_file="${workdir}/failed_regions.tsv"
         local failed_file
         : > "$fresh_file"
         : > "$failed_profiles_file"
+        : > "$failed_regions_file"
         for failed_file in "$workdir"/clusters.*; do
             [[ -f "$failed_file" ]] || continue
             cat "$failed_file" >> "$fresh_file"
@@ -244,59 +252,109 @@ EOF
             printf '%s\n' "${failed_file#"$workdir"/failed-profiles.}" >> "$failed_profiles_file"
         done
 
-        local error_file error_name profile region label first_line failed_profile sso_profile
-        local has_other_errors=0
-        local already_seen
-        local -a sso_profiles
-        sso_profiles=()
+        for failed_file in "$workdir"/failed-clusters.*; do
+            [[ -f "$failed_file" ]] || continue
+            local failed_name="${failed_file##*/failed-clusters.}"
+            printf '%s\t%s\n' "${failed_name%.*}" "${failed_name##*.}" >> "$failed_regions_file"
+        done
+
+        local error_file error_name profile region first_line
+        local sso_errors_file="${workdir}/sso-errors.tsv"
+        local other_errors_file="${workdir}/other-errors.tsv"
+        : > "$sso_errors_file"
+        : > "$other_errors_file"
         for error_file in "$workdir"/err.*; do
             [[ -s "$error_file" ]] || continue
             error_name="${error_file##*/err.}"
             if [[ -f "$workdir/failed-regions.$error_name" ]]; then
                 profile="$error_name"
-                failed_profile="$profile"
-                label="$profile (region discovery)"
+                region="region discovery"
             elif [[ "$error_name" == *.* ]]; then
                 profile="${error_name%.*}"
                 region="${error_name##*.}"
                 [[ -f "$workdir/failed-clusters.$profile.$region" ]] || continue
-                failed_profile="$profile"
-                label="$profile/$region"
             else
                 continue
             fi
 
-            first_line=$(awk 'NR == 1 { print; exit }' "$error_file")
-            if awk 'tolower($0) ~ /sso|token.*expired|expiredtoken|unauthorizedssotoken/ { found = 1; exit } END { exit !found }' "$error_file"; then
-                already_seen=0
-                for sso_profile in "${sso_profiles[@]}"; do
-                    [[ "$sso_profile" == "$failed_profile" ]] && already_seen=1
-                done
-                if ((already_seen == 0)); then
-                    sso_profiles+=("$failed_profile")
-                fi
+            first_line=$(awk 'NF { print; exit }' "$error_file")
+            [[ -n "$first_line" ]] || first_line="No error message captured."
+            if awk '
+                {
+                    message = tolower($0)
+                    if (message ~ /token has expired/ ||
+                        message ~ /refresh failed/ ||
+                        message ~ /sso session.*(expired|invalid)/ ||
+                        message ~ /error loading sso token/ ||
+                        message ~ /session token (not found|.*invalid)/ ||
+                        message ~ /unauthorizedssotoken/ ||
+                        message ~ /expiredtoken/ ||
+                        message ~ /security token.*expired/ ||
+                        message ~ /aws sso login/) {
+                        found = 1
+                        exit
+                    }
+                }
+                END { exit !found }
+            ' "$error_file"; then
+                printf '%s\t%s\t%s\n' "$profile" "$region" "$first_line" >> "$sso_errors_file"
             else
-                if ((has_other_errors == 0)); then
-                    echo "AWS errors:" >&2
-                    has_other_errors=1
-                fi
-                printf '  %s: %s\n' "$label" "$first_line" >&2
+                printf '%s\t%s\t%s\n' "$profile" "$region" "$first_line" >> "$other_errors_file"
             fi
         done
-        if ((${#sso_profiles[@]} > 0)); then
-            printf 'Expired AWS SSO session for profiles: %s. Run `aws-login <profile>` or `aws sso login --profile <profile>`.\n' \
-                "${sso_profiles[*]}" >&2
+
+        if [[ -s "$sso_errors_file" ]]; then
+            echo "Expired AWS SSO session:" >&2
+            awk -F '\t' '
+                {
+                    key = $1 SUBSEP $3
+                    if (!seen[key]++) {
+                        order[++count] = key
+                        profile[key] = $1
+                        message[key] = $3
+                    }
+                }
+                END {
+                    for (i = 1; i <= count; i++) {
+                        key = order[i]
+                        printf "  %s: %s\n", profile[key], message[key]
+                    }
+                }
+            ' "$sso_errors_file" >&2
+            echo 'Run `aws-login` or `aws sso login --profile <profile>`.' >&2
+        fi
+        if [[ -s "$other_errors_file" ]]; then
+            echo "AWS errors:" >&2
+            awk -F '\t' '
+                {
+                    key = $1 SUBSEP $3
+                    region_key = key SUBSEP $2
+                    if (!seen[key]++) {
+                        order[++count] = key
+                        profile[key] = $1
+                        message[key] = $3
+                    }
+                    if (!seen_region[region_key]++) {
+                        regions[key] = regions[key] (regions[key] ? ", " : "") $2
+                    }
+                }
+                END {
+                    for (i = 1; i <= count; i++) {
+                        key = order[i]
+                        printf "  %s [%s]: %s\n", profile[key], regions[key], message[key]
+                    }
+                }
+            ' "$other_errors_file" >&2
         fi
 
-        awk -F '\t' '
-            FILENAME == ARGV[1] { failed[$1] = 1; next }
-            !($1 in failed) && !seen[$0]++ { print }
-        ' "$failed_profiles_file" "$fresh_file" > "$merged_file"
+        awk -F '\t' '!seen[$0]++ { print }' "$fresh_file" > "$merged_file"
         if [[ -f "$cache_file" ]]; then
             awk -F '\t' '
-                FILENAME == ARGV[1] { failed[$1] = 1; next }
-                $1 in failed && !seen[$0]++ { print }
-            ' "$failed_profiles_file" "$cache_file" >> "$merged_file"
+                FILENAME == ARGV[1] { failed_profile[$1] = 1; next }
+                FILENAME == ARGV[2] { failed_region[$1 SUBSEP $2] = 1; next }
+                FILENAME == ARGV[3] { seen[$0] = 1; next }
+                (($1 in failed_profile) || (($1 SUBSEP $2) in failed_region)) && !seen[$0]++ { print }
+            ' "$failed_profiles_file" "$failed_regions_file" "$merged_file" "$cache_file" >> "$merged_file"
         fi
 
         local cache_tmp
@@ -311,8 +369,8 @@ EOF
         fi
         clusters=$(cat "$merged_file")
         cache_status="Fresh AWS scan."
-        if [[ -s "$failed_profiles_file" && "$old_cache_exists" -eq 1 ]]; then
-            cache_status="Fresh AWS scan; retained prior cache entries for failed profiles (previous cache age: ${old_cache_age})."
+        if [[ "$old_cache_exists" -eq 1 ]] && [[ -s "$failed_profiles_file" || -s "$failed_regions_file" ]]; then
+            cache_status="Fresh AWS scan; retained prior cache entries for failed profiles or regions (previous cache age: ${old_cache_age})."
         fi
     fi
 

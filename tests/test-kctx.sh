@@ -9,7 +9,7 @@ root="$(mktemp -d "${TMPDIR:-/tmp}/test-kctx.XXXXXX")"
 trap 'rm -rf -- "$root"' EXIT
 
 stubs="$root/stubs"
-mkdir -p "$stubs" "$root/tmp-default" "$root/tmp-regions" "$root/tmp-cancel" "$root/tmp-no-match" "$root/tmp-cache" "$root/tmp-refresh" "$root/tmp-errors"
+mkdir -p "$stubs" "$root/tmp-default" "$root/tmp-regions" "$root/tmp-cancel" "$root/tmp-no-match" "$root/tmp-cache" "$root/tmp-refresh" "$root/tmp-errors" "$root/tmp-partial" "$root/tmp-fallback"
 
 cat > "$stubs/aws" <<'EOF'
 #!/usr/bin/env bash
@@ -21,11 +21,34 @@ case "$1 $2" in
   "configure list-profiles")
     if [[ "${AWS_SCENARIO:-}" == errors ]]; then
       printf 'dev\nprod\nexpired\ndenied\n'
+    elif [[ "${AWS_SCENARIO:-}" == partial-failure ]]; then
+      printf 'partial\n'
+    elif [[ "${AWS_SCENARIO:-}" == region-fallback ]]; then
+      printf 'fallback\n'
     else
       printf 'dev\nprod\n'
     fi
     ;;
+  "configure get")
+    if [[ "${AWS_SCENARIO:-}" == region-fallback ]]; then
+      printf 'eu-west-1\n'
+    fi
+    ;;
   "ec2 describe-regions")
+    profile=''
+    region=''
+    previous=''
+    for arg in "$@"; do
+      case "$previous" in
+        --profile) profile="$arg" ;;
+        --region) region="$arg" ;;
+      esac
+      previous="$arg"
+    done
+    if [[ "${AWS_SCENARIO:-}" == region-fallback && "$profile" == fallback && "$region" == us-east-1 ]]; then
+      printf '\nAccessDeniedException: region discovery denied\n' >&2
+      exit 254
+    fi
     printf 'us-east-1 sa-east-1\n'
     ;;
   "eks list-clusters")
@@ -46,10 +69,19 @@ case "$1 $2" in
           exit 254
           ;;
         denied)
-          printf 'AccessDeniedException: not authorized to list clusters\n' >&2
+          printf '\nAccessDeniedException: not authorized to perform eks:ListClusters for arn:aws:sts::123456789012:assumed-role/AWSReservedSSO_Admin_abc/user\n' >&2
           exit 254
           ;;
       esac
+    fi
+    if [[ "${AWS_SCENARIO:-}" == partial-failure && "$profile" == partial ]]; then
+      if [[ "$region" == us-east-1 ]]; then
+        printf 'AccessDeniedException: not authorized to list clusters in this region\n' >&2
+        exit 254
+      fi
+      if [[ "$region" == sa-east-1 ]]; then
+        printf 'partial-new-cluster\n'
+      fi
     fi
     if [[ "$profile/$region" == 'prod/sa-east-1' ]]; then
       printf 'prod-cluster\n'
@@ -214,8 +246,32 @@ PATH="$stubs:$PATH" STUB_LOG="$log" TMPDIR="$root/tmp-errors" KCTX_DIR="$errors_
   bash "$script" --refresh old-cluster >"$root/errors.out" 2>"$root/errors.err"
 grep -Fq 'expired' "$root/errors.err" || fail 'expired SSO profile was not summarized'
 grep -Fq 'aws-login' "$root/errors.err" || fail 'SSO summary did not recommend aws-login'
-grep -Fq 'denied/sa-east-1: AccessDeniedException: not authorized to list clusters' "$root/errors.err" || fail 'AccessDenied error was not summarized'
+grep -Fq '  expired: Token has expired' "$root/errors.err" || fail 'SSO summary did not include the expired profile reason'
+grep -Fq 'denied [sa-east-1]: AccessDeniedException: not authorized to perform eks:ListClusters' "$root/errors.err" || fail 'AccessDenied error was not summarized'
+if awk '
+  /^Expired AWS SSO session:/ { in_sso = 1; next }
+  /^Run / { in_sso = 0 }
+  in_sso && $1 == "denied:" { found = 1 }
+  END { exit !found }
+' "$root/errors.err"; then
+  fail 'AccessDenied for an AWSReservedSSO role was misclassified as an expired session'
+fi
 awk -F '\t' '$1 == "expired" && $2 == "sa-east-1" && $3 == "old-cluster" { found = 1 } END { exit !found }' "$errors_cache/clusters.tsv" || fail 'old clusters for failed profile were not retained'
+grep -Fq 'AccessDeniedException: not authorized to perform eks:ListClusters' "$root/errors.err" || fail 'leading blank stderr line hid the AWS error'
+
+partial_cache="$root/partial-kctx"
+mkdir -p "$partial_cache"
+printf 'partial\tus-east-1\tpartial-old-cluster\n' > "$partial_cache/clusters.tsv"
+: > "$log"
+PATH="$stubs:$PATH" STUB_LOG="$log" TMPDIR="$root/tmp-partial" KCTX_DIR="$partial_cache" AWS_SCENARIO=partial-failure \
+  bash "$script" --refresh >"$root/partial.out" 2>"$root/partial.err"
+awk -F '\t' '$1 == "partial" && $2 == "us-east-1" && $3 == "partial-old-cluster" { old = 1 } $1 == "partial" && $2 == "sa-east-1" && $3 == "partial-new-cluster" { fresh = 1 } END { exit !(old && fresh) }' "$partial_cache/clusters.tsv" || fail 'successful region result was lost when another region failed'
+
+: > "$log"
+PATH="$stubs:$PATH" STUB_LOG="$log" TMPDIR="$root/tmp-fallback" KCTX_DIR="$root/fallback-kctx" AWS_SCENARIO=region-fallback \
+  bash "$script" --refresh >"$root/fallback.out" 2>"$root/fallback.err"
+grep -Fq 'aws configure get region --profile fallback' "$log" || fail 'configured region was not queried after region discovery failed'
+grep -Fq 'aws eks list-clusters --profile fallback --region eu-west-1' "$log" || fail 'configured region was not used as region-discovery fallback'
 
 if command -v zsh >/dev/null 2>&1; then
   kctx_config="$HOME/.kube/kctx/config"
