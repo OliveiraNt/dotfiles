@@ -1,0 +1,67 @@
+add_newline = false
+
+format = """
+[╭─](bold white)[](#292828)$os[](white bg:#292828)${env_var.HTTPS_PROXY}$directory$python$java$golang[](#292828)\
+$fill[](#292828)$git_branch$kubernetes$time[](#292828)
+[╰─](bold white)$character"""
+
+[os]
+disabled = false
+style = 'bold white bg:#292828'
+format = '[ $symbol ]($style)'
+
+[os.symbols]
+Windows = '󰍲 '
+Linux = '󰌽 '
+Ubuntu = ' '
+Macos = '󰀵 '
+Redhat = " "
+
+[directory]
+truncation_length = 3
+truncate_to_repo = false
+style = 'bold blue bg:#292828'
+format = '[ 󰉋 $path ]($style)'
+
+[git_branch]
+symbol = ' '
+style = 'bold green bg:#292828'
+format = '[ $symbol$branch ]($style)[](white bg:#292828)'
+
+[kubernetes]
+disabled = false
+style = 'bold purple bg:#292828'
+format = '[ $context 󱃾 ](bold purple bg:#292828)[$namespace ](bold cyan bg:#292828)[](white bg:#292828)'
+
+[time]
+disabled = false
+time_format = '%T'
+style = 'bold cyan bg:#292828'
+format = '[ $time  ]($style)'
+
+[character]
+success_symbol = '[❯](bold green)'
+error_symbol = '[❯](bold red)'
+
+[env_var.HTTPS_PROXY]
+variable = 'HTTPS_PROXY'
+style = 'bold green bg:#292828'
+format = '[ 󱊪 ]($style)[](white bg:#292828)'
+
+[python]
+symbol = '󰌠 '
+style = 'bold yellow bg:#292828'
+format = '[](white bg:#292828)[ ${symbol}${version}${pyenv_prefix}\(${virtualenv}\) ]($style)'
+
+[java]
+symbol = ' '
+style = 'bold red bg:#292828'
+format = '[](white bg:#292828)[ ${symbol}${version} ]($style)'
+
+[golang]
+symbol = ' '
+style = 'bold blue bg:#292828'
+format = '[](white bg:#292828)[ ${symbol}${version} ]($style)'
+
+[fill]
+symbol = '-'

@@ -1,0 +1,1 @@
+# Configurações pessoais ficam nos arquivos zsh/combo/<sistema>-personal.zsh.

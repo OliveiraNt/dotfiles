@@ -1,0 +1,5 @@
+# Copie para ~/.zshrc.local e substitua os valores pelos seus.
+# Este arquivo local não deve ser commitado.
+
+# Use chaves SSH em vez de armazenar senhas em aliases.
+# alias server='ssh root@SEU_SERVIDOR'
